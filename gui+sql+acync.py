@@ -2,17 +2,16 @@ from PyQt6.QtWidgets import *
 from PyQt6.QtCore import *
 from PyQt6.QtGui import *
 import sys
-import os
 import traceback
-import threading
+import qasync
+import asyncio
 from analyse import process_img
 import sql
+
 
 file_path = ""
 openWindows = []
 
-bg_res = None
-bg_err = None
 
 def photoImport():
     global file_path
@@ -20,131 +19,119 @@ def photoImport():
     if path:
         file_path = path
         pixmap = QPixmap(file_path)
+        if pixmap.isNull():
+            text.setText("Ошибка загрузки фото")
+            return
+
+        pixmap = pixmap.scaled(220, 180, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
 
 
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setOpacity(0.5)
-        pen = QPen(QColor(0, 255, 0))
-        pen.setWidth(3)
-        painter.setPen(pen)
+        painter = QPainter()
+        if painter.begin(pixmap):
+            try:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing) #калибрововчная маска
+                painter.setOpacity(0.5)
+                pen = QPen(QColor(0, 255, 0))
+                pen.setWidth(3)
+                painter.setPen(pen)
 
-        brush = QBrush(QColor(0, 255, 0))
-        painter.setBrush(brush)
+                brush = QBrush(QColor(0, 255, 0))
+                painter.setBrush(brush)
 
-        brick_w = 80
-        brick_h = 25
+                brick_w = 80//2
+                brick_h = 25//2
 
-        x_pos = 20
-        y_pos = pixmap.height() - brick_h - 20
-
-        painter.drawRect(x_pos, y_pos, brick_w, brick_h)
-
-        painter.end()
-        
+                x_pos = 10
+                y_pos = max(pixmap.height() - brick_h - 10, 10)
+                rect = QRect(x_pos, y_pos, brick_w, brick_h)
+                painter.drawRect(rect)
+            except Exception as e:
+                print("ошибка рисования")
+            finally:
+                painter.end()
+        else:
+            print("err")
         photo.setPixmap(pixmap)
         text.setText("PHOTO LOADED")
         choose.setStyleSheet('background-color: green; color:white;')
 
-def background_math():
-    global bg_res, bg_err
-    try:
-        mask_bytes, plot_bytes, report_text, D_out, R2_out = process_img(file_path)  #!!!!!!!!!
-        sql.save_result(file_path, D_out, R2_out)
-        bg_res = (mask_bytes, plot_bytes, report_text)
-        bg_err = None
-    except Exception as e:
-        bg_err = str(e)
-
-
-def check():
-    global bg_res, bg_err
-    if bg_res is None and bg_err is None:
-        return
-    timer.stop()
-    start.setEnabled(True)
-
-    if bg_err:
-        text.setText(str(bg_err))
-        bg_err = None
-        return
-
-    mask_bytes, plot_bytes, report_text = bg_res
-    text.setText(report_text)
-    pm_mask = QPixmap()
-    pm_mask.loadFromData(mask_bytes)
-    w1 = QLabel()
-    w1.setWindowTitle("Маска")
-    w1.setPixmap(pm_mask)
-    w1.setScaledContents(True)
-    w1.resize(600, 450)
-    w1.show()
-        
-    pm_plot = QPixmap()
-    pm_plot.loadFromData(plot_bytes)
-    w2 = QLabel()
-    w2.setWindowTitle("График")
-    w2.setPixmap(pm_plot)
-    w2.setScaledContents(True)
-    w2.resize(600, 450)
-    w2.show()
-        
-    openWindows.extend([w1, w2])
-    bg_res = None
-    
 
     
 
 
-
-def startwork():
+@qasync.asyncSlot()
+async def startwork(checked = False):
     try:
-        global bg_res, bg_err, timer
-        
         if file_path and not photo.pixmap().isNull():
             text.setText('...')
             start.setEnabled(False)
 
-            bg_res = None
-            bg_err = None
+            #расчеты в отдльный поток
+            mask_bytes, plot_bytes, report_text, D_out, R2_out = await loop.run_in_executor(None, process_img, file_path)
+    #запись в БД в отдельный потое
+            await loop.run_in_executor(None, sql.save_result, file_path, D_out, R2_out)
 
-            t = threading.Thread(target = background_math)
-            t.start()
 
-            timer = QTimer()
-            timer.timeout.connect(check)
-            timer.start(100)
-            
-        
-            
+            #все кончилось и репорт в окне
+            text.setText(report_text)
+
+            pm_mask = QPixmap() #маска
+            pm_mask.loadFromData(mask_bytes)
+            w1 = QLabel()
+            w1.setWindowTitle("Маска")
+            w1.setPixmap(pm_mask)
+            w1.setScaledContents(True)
+            w1.resize(600, 450)
+            w1.show()
+
+            pm_plot = QPixmap() #график
+            pm_plot.loadFromData(plot_bytes)
+            w2 = QLabel()
+            w2.setWindowTitle("График")
+            w2.setPixmap(pm_plot)
+            w2.setScaledContents(True)
+            w2.resize(600, 450)
+            w2.show()
+
+            openWindows.extend([w1, w2])
+            start.setEnabled(True)
         else:
             text.setText("NO PHOTO")
     except Exception:
+        start.setEnabled(True)
         text.setText(traceback.format_exc())
+
+        
+
         
 def exit_click():
-    Window.close()
+    app.quit()
 
 app = QApplication(sys.argv)
+loop = qasync.QEventLoop(app)
+asyncio.set_event_loop(loop)
+
+
+
 Window = QWidget()
 Window.resize(1020, 680)
 
-#preview (добавить калибровочную маску)
+#превью
 photo = QLabel(Window)
 photo.setStyleSheet('border: 1px solid gray;')
 photo.setScaledContents(True)
 photo.move(50, 150)
 photo.resize(220, 180)
 
-choose = QPushButton('CHOOSE PHOTO', Window)
+choose = QPushButton('CHOOSE PHOTO', Window) #кноспа выбора
 choose.move(50, 100)
 choose.resize(120, 30)
 
-start = QPushButton('START', Window)
+start = QPushButton('START', Window) #кнопка старта
 start.move(510, 500)
 start.resize(200, 40)
 
-buttonExit = QPushButton('╳', Window)
+buttonExit = QPushButton('╳', Window) #кнопка выхода из программы 
 buttonExit.setStyleSheet('background-color: red; color:white; font-size: 20px;')
 buttonExit.move(1, 1)
 buttonExit.resize(40, 30)
@@ -164,4 +151,6 @@ buttonExit.clicked.connect(exit_click)
 sql.init_db()
 
 Window.show()
-sys.exit(app.exec())
+
+with loop:
+    loop.run_forever()
